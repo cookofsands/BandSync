@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Node
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+dist/
+build/
+
+# Local configuration
+.env
+*.local
+
+# Runtime data
+data/app.db
+data/sessions/*
+!data/sessions/.gitkeep
+data/demo-input/
+data/demo-output/
+data/external/
+
+# Editors and OS
+.vscode/*
+!.vscode/extensions.json
+.trae/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Coverage
+.coverage
+htmlcov/
+
+# Acoustic source-transfer artifacts
+*.transfer.wav
+*.source-bundle.zip
+
+# Vendored runtime (Demucs weights, PyTorch DLLs, ZLUDA shim — ~4.7 GB)
+# Provision separately; see "可选扩展能力" in README.
+vendor/
+data/separations/

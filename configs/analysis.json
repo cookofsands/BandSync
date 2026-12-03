@@ -1,0 +1,15 @@
+{
+  "analysis_sample_rate": 22050,
+  "hop_length": 256,
+  "onset_delta": 0.07,
+  "onset_wait_frames": 2,
+  "match_window_ms": 120.0,
+  "window_beats": 16,
+  "minimum_matches": 4,
+  "good_offset_ms": 25.0,
+  "warning_offset_ms": 45.0,
+  "bad_offset_ms": 75.0,
+  "minimum_coverage_pct": 20.0,
+  "tempo_cv_warning_pct": 3.5,
+  "maximum_problem_windows": 8
+}
