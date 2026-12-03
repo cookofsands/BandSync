@@ -239,12 +239,27 @@ def _print_report(rows: list[dict], baseline: list[dict], out_dir: Path) -> None
     invalid = sum(1 for r in rows if not r["valid"])
     if invalid:
         print()
-        print(f"  另外 {invalid} 个样本因覆盖率或匹配数不足被排除，未计入上表")
+        print(f"  另外 {invalid} 个样本因目标覆盖率或匹配数不足被排除，未计入上表")
+
+    print()
+    print("=" * 78)
+    print("扣除该曲自身基线后的误差（衡量对偏移“变化”的追踪能力）")
+    print("=" * 78)
+    print(f"{'注入':>8} {'样本':>5} {'中位误差':>10} {'中位绝对':>10} {'P95绝对':>10} {'最大绝对':>10}")
+    for key, group in ordered:
+        deltas = np.array([r["delta_error_ms"] for r in group], dtype=float)
+        abs_delta = np.abs(deltas)
+        print(
+            f"{key:>8} {len(group):>5d} {np.median(deltas):>10.2f} "
+            f"{np.median(abs_delta):>10.2f} {np.percentile(abs_delta, 95):>10.2f} "
+            f"{abs_delta.max():>10.2f}"
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "offset_recovery.csv"
     fieldnames = [
         "track", "injected_ms", "estimate_ms", "error_ms", "abs_error_ms",
+        "baseline_ms", "delta_error_ms", "abs_delta_error_ms",
         "coverage_pct", "reference_coverage_pct", "matched_count",
         "data_confidence", "valid", "note",
     ]
@@ -262,6 +277,11 @@ def _print_report(rows: list[dict], baseline: list[dict], out_dir: Path) -> None
                     "n": len(valid_base),
                     "median_bias_ms": float(np.median([r["estimate_ms"] for r in valid_base]))
                     if valid_base else None,
+                    "iqr_bias_ms": [
+                        float(np.percentile([r["estimate_ms"] for r in valid_base], 25)),
+                        float(np.percentile([r["estimate_ms"] for r in valid_base], 75)),
+                    ]
+                    if valid_base else None,
                 },
                 "by_level": {
                     key: {
@@ -272,6 +292,12 @@ def _print_report(rows: list[dict], baseline: list[dict], out_dir: Path) -> None
                         ),
                         "p95_abs_error_ms": float(
                             np.percentile([abs(r["error_ms"]) for r in group], 95)
+                        ),
+                        "median_abs_delta_error_ms": float(
+                            np.median([r["abs_delta_error_ms"] for r in group])
+                        ),
+                        "p95_abs_delta_error_ms": float(
+                            np.percentile([r["abs_delta_error_ms"] for r in group], 95)
                         ),
                     }
                     for key, group in ordered
@@ -347,6 +373,7 @@ def main() -> int:
             drum_path = workdir / "drums.wav"
             _write_wav(drum_path, drums, sr)
             base = _measure(drum_path, bass, sr, config, workdir)
+            base_estimate = float(base["median_offset_ms"] or 0.0)
             base_row = {
                 "track": name,
                 "injected_ms": 0.0,
@@ -370,6 +397,11 @@ def main() -> int:
                     estimate = measured["median_offset_ms"]
                     if estimate is None:
                         estimate = 0.0
+                    # Two different questions, reported separately:
+                    #   error_ms          absolute accuracy, detector bias included
+                    #   delta_error_ms    does the estimate track *changes* in
+                    #                     offset, with this track's own bias removed
+                    delta = float(estimate - injected) - base_estimate
                     rows.append(
                         {
                             "track": name,
@@ -377,6 +409,9 @@ def main() -> int:
                             "estimate_ms": float(estimate),
                             "error_ms": float(estimate - injected),
                             "abs_error_ms": float(abs(estimate - injected)),
+                            "baseline_ms": base_estimate,
+                            "delta_error_ms": delta,
+                            "abs_delta_error_ms": abs(delta),
                             "coverage_pct": measured["coverage_pct"],
                             "reference_coverage_pct": measured["reference_coverage_pct"],
                             "matched_count": measured["matched_count"],
@@ -393,14 +428,16 @@ def main() -> int:
 def self_check(metrics: dict, config: AnalysisConfig) -> bool:
     """Reject samples the pipeline itself would flag as low-confidence.
 
-    Including them would let a handful of tracks with almost no matched
-    events dominate the P95 — which is exactly the failure mode the
-    coverage warning exists to prevent.
+    Note the gate is on *target* coverage and match count only.  Reference
+    coverage is deliberately not gated: it is ``matched / drum_onsets``, and a
+    real drum stem exposes kick, snare and hi-hat separately, so roughly three
+    times as many onsets as the bass line has notes.  Its ceiling is therefore
+    structural (often ~35%), not a quality signal, and gating on it threw away
+    perfectly good tracks during the first real-data run.
     """
     target = metrics.get("coverage_pct") or 0.0
-    reference = metrics.get("reference_coverage_pct") or 0.0
     matched = metrics.get("matched_count") or 0
-    if min(target, reference) < config.minimum_coverage_pct:
+    if target < config.minimum_coverage_pct:
         return False
     return matched >= config.minimum_matches
 
