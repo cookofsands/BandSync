@@ -53,3 +53,6 @@ scripts/_*.py
 scripts/package_*.ps1
 scripts/probe_weight_urls.py
 scripts/download_bili_audio.py
+
+# Validation output
+results/
