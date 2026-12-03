@@ -22,9 +22,11 @@ Stdlib only, no extra dependencies.
 from __future__ import annotations
 
 import argparse
+import http.client
 import struct
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -33,6 +35,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 DEFAULT_URL = "https://zenodo.org/records/3338373/files/musdb18hq.zip?download=1"
+
+# Fetch in pieces so a mid-stream drop only costs one piece.  A single 50 MB
+# Range request over a flaky link fails whole; 4 MB pieces make the retry cheap.
+CHUNK = 4 << 20
+RETRIES = 5
 
 EOCD_SIG = b"PK\x05\x06"
 ZIP64_LOCATOR_SIG = b"PK\x06\x07"
@@ -87,26 +94,52 @@ class RemoteZip:
         return int(content_range.rsplit("/", 1)[1])
 
     def read(self, start: int, end: int) -> bytes:
-        """Inclusive byte range.  Retries once on a short read."""
+        """Inclusive byte range, fetched in resilient chunks."""
         if end >= self.size:
             end = self.size - 1
+        if start > end:
+            raise RuntimeError(f"越界读取 {start}-{end}，文件只有 {self.size} 字节")
+        out = bytearray()
+        cursor = start
+        while cursor <= end:
+            stop = min(cursor + CHUNK - 1, end)
+            out += self._read_once(cursor, stop)
+            cursor = stop + 1
+        return bytes(out)
+
+    def _read_once(self, start: int, end: int) -> bytes:
         want = end - start + 1
-        for attempt in range(3):
+        reason = "未知"
+        for attempt in range(RETRIES):
             request = urllib.request.Request(
                 self.url,
                 headers={**self.headers, "Range": f"bytes={start}-{end}"},
             )
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                if response.status != 206:
-                    raise RangeUnsupported("分片请求被降级为整包响应，中止以免下载 22.7GB。")
-                data = response.read()
-            with self._lock:
-                self.bytes_downloaded += len(data)
-            if len(data) == want:
-                return data
-            if attempt == 2:
-                raise RuntimeError(f"分片读取不完整：期望 {want} 字节，实际 {len(data)}")
-        raise AssertionError("unreachable")
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    if response.status != 206:
+                        raise RangeUnsupported("分片请求被降级为整包响应，中止以免下载 22.7GB。")
+                    data = response.read()
+                with self._lock:
+                    self.bytes_downloaded += len(data)
+                if len(data) == want:
+                    return data
+                reason = f"分片不完整 {len(data)}/{want} 字节"
+            except urllib.error.HTTPError as exc:
+                # Auth and missing-file errors will not fix themselves; retrying
+                # only delays the real message.
+                if exc.code in (401, 403, 404):
+                    raise SystemExit(self._explain_http(exc)) from exc
+                reason = f"HTTP {exc.code}"
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                # A connection cut mid-stream surfaces as IncompleteRead, which
+                # is neither URLError nor OSError and would otherwise escape.
+                reason = f"{type(exc).__name__}: {exc}"
+            time.sleep(min(2**attempt, 8))
+        raise RuntimeError(
+            f"读取 {start}-{end} 连续 {RETRIES} 次失败（{reason}）。"
+            "链路不稳，可减小并发重试：--workers 1"
+        )
 
     @staticmethod
     def _explain_http(exc: urllib.error.HTTPError) -> str:
