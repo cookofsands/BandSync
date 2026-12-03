@@ -47,3 +47,9 @@ htmlcov/
 # Provision separately; see "可选扩展能力" in README.
 vendor/
 data/separations/
+
+# One-off maintenance scripts and local packaging helpers
+scripts/_*.py
+scripts/package_*.ps1
+scripts/probe_weight_urls.py
+scripts/download_bili_audio.py
