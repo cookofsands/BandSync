@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
-from analysis import AnalysisConfig, analyze_session
+# Running a file puts its own directory on sys.path, not the project root, so
+# `python scripts/analyze_demo.py` fails unless the package was installed with
+# `pip install -e .`.  Make the documented command work either way.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from analysis import AnalysisConfig, analyze_session  # noqa: E402
 
 INPUT = Path("data/demo-input")
 OUTPUT = Path("data/demo-output/analysis.json")

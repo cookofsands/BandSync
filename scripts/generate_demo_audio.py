@@ -54,7 +54,10 @@ def main() -> None:
     for instrument, audio in build_tracks().items():
         sf.write(OUTPUT / f"{instrument}.wav", audio, SAMPLE_RATE, subtype="PCM_16")
     print(f"Generated synchronized demo tracks in {OUTPUT.resolve()}")
-    print("Known condition: bass is +18ms globally and +72ms from 20s to 28s.")
+    print("Known conditions:")
+    print("  drums   : on the beat (reference)")
+    print("  bass    : +18ms globally, +72ms between 20s and 28s")
+    print("  guitar  : -22ms globally (deliberately early)")
 
 
 if __name__ == "__main__":

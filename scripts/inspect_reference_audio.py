@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
-from analysis.audio import load_mono
-from analysis.config import AnalysisConfig
-from analysis.features import build_tempo_curve, detect_drum_beats, detect_onsets
-from analysis.metrics import tempo_metrics
+# See analyze_demo.py: make the script runnable without an editable install.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from analysis.audio import load_mono  # noqa: E402
+from analysis.config import AnalysisConfig  # noqa: E402
+from analysis.features import (  # noqa: E402
+    build_tempo_curve,
+    detect_drum_beats,
+    detect_onsets,
+)
+from analysis.metrics import tempo_metrics  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
