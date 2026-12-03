@@ -245,9 +245,17 @@ class RemoteZip:
 
 
 def _relative(name: str) -> PurePosixPath:
-    """Drop the single wrapper folder: musdb18hq/test/X/drums.wav -> test/X/drums.wav"""
+    """Locate the split folder, with or without a wrapper dir.
+
+    Seen both layouts: ``musdb18hq/test/X/drums.wav`` and ``test/X/drums.wav``.
+    Returning a path that starts at ``train``/``test`` keeps the callers'
+    ``parts[0] != "test"`` filter valid for both.
+    """
     parts = PurePosixPath(name).parts
-    return PurePosixPath(*parts[1:]) if len(parts) > 1 else PurePosixPath(name)
+    for index, part in enumerate(parts[:2]):
+        if part in ("train", "test"):
+            return PurePosixPath(*parts[index:])
+    return PurePosixPath(name)
 
 
 def main() -> int:

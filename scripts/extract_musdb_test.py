@@ -46,21 +46,23 @@ def _select(
 ) -> list[tuple[zipfile.ZipInfo, PurePosixPath]]:
     """Return (member, relative destination) for test-set wavs we want.
 
-    ``stems=None`` means every stem.  The archive wraps everything in a single
-    top-level folder, so the first path component is dropped and the rest is
-    kept as-is (``musdb18hq/test/X/drums.wav`` -> ``test/X/drums.wav``).
+    ``stems=None`` means every stem.  The archive has been seen both with and
+    without a wrapper folder (``musdb18hq/test/...`` vs ``test/...``), so the
+    split name is located rather than assumed to be at a fixed depth.
     """
     picked: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
     for member in members:
         if member.is_dir():
             continue
         parts = PurePosixPath(member.filename).parts
-        if len(parts) < 4 or parts[1] != "test":
+        base = 0
+        if parts[0] not in ("train", "test"):
+            base = 1
+        if len(parts) < base + 3 or parts[base] != "test":
             continue
-        # parts: (<root>, "test", "<track>", "<file>.wav")
         if stems is not None and PurePosixPath(parts[-1]).stem not in stems:
             continue
-        picked.append((member, PurePosixPath(*parts[1:])))
+        picked.append((member, PurePosixPath(*parts[base:])))
     return picked
 
 
