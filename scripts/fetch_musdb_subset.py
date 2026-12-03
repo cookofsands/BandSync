@@ -24,9 +24,11 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+import threading
 import urllib.error
 import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -62,6 +64,7 @@ class RemoteZip:
         if cookie:
             self.headers["Cookie"] = cookie
         self.bytes_downloaded = 0
+        self._lock = threading.Lock()
         self.size = self._probe()
 
     # -- transport ---------------------------------------------------------
@@ -97,7 +100,8 @@ class RemoteZip:
                 if response.status != 206:
                     raise RangeUnsupported("分片请求被降级为整包响应，中止以免下载 22.7GB。")
                 data = response.read()
-            self.bytes_downloaded += len(data)
+            with self._lock:
+                self.bytes_downloaded += len(data)
             if len(data) == want:
                 return data
             if attempt == 2:
@@ -223,6 +227,12 @@ def main() -> int:
     parser.add_argument("--tracks", help="只取名字包含该子串的曲目")
     parser.add_argument("--list", action="store_true", help="只列出目录内容，不下载音频")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="并发连接数。国际链路下单条 TCP 吃不满带宽，开 4-8 条通常快数倍",
+    )
     args = parser.parse_args()
 
     if not args.list and args.out is None:
@@ -275,20 +285,37 @@ def main() -> int:
         line += f"（整包 {archive.size / 2**30:.1f} GB 的 {total / archive.size * 100:.0f}%）"
     print(line, flush=True)
 
-    done = 0
+    todo: list[tuple[Entry, PurePosixPath, Path]] = []
     for entry, rel in wanted:
         dest = args.out / rel
         if dest.exists() and not args.overwrite:
-            done += 1
             continue
+        todo.append((entry, rel, dest))
+
+    if len(todo) < len(wanted):
+        print(f"已有 {len(wanted) - len(todo)} 个文件，跳过（--overwrite 可强制重下）", flush=True)
+
+    def fetch_one(item: tuple[Entry, PurePosixPath, Path]) -> PurePosixPath:
+        entry, rel, dest = item
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(archive.extract(entry))
-        done += 1
-        print(
-            f"  [{done}/{len(wanted)}] {rel.parent.name} / {rel.name}"
-            f"  已下载 {archive.bytes_downloaded / 2**20:.0f} MB",
-            flush=True,
-        )
+        # Write to .part and rename only after the CRC check passes, so an
+        # interrupted run never leaves a truncated file that a re-run skips.
+        temp = dest.with_name(dest.name + ".part")
+        temp.write_bytes(archive.extract(entry))
+        temp.replace(dest)
+        return rel
+
+    done = len(wanted) - len(todo)
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futures = [pool.submit(fetch_one, item) for item in todo]
+        for future in as_completed(futures):
+            rel = future.result()
+            done += 1
+            print(
+                f"  [{done}/{len(wanted)}] {rel.parent.name} / {rel.name}"
+                f"  累计 {archive.bytes_downloaded / 2**20:.0f} MB",
+                flush=True,
+            )
 
     print(f"完成：{len(tracks)} 首，位于 {args.out / 'test'}")
     print(f"总计只拉取 {archive.bytes_downloaded / 2**20:.0f} MB")
