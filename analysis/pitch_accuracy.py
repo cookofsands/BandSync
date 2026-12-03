@@ -18,6 +18,7 @@ librosa version.  We still *use* librosa as a low-level signal helper
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import librosa
@@ -419,6 +420,314 @@ def _compute_pitch_jump_ratio(f0_stable: np.ndarray, midi_stable: np.ndarray) ->
     return float(np.mean(jumps[reasonable] > 80.0))
 
 
+# ---------------------------------------------------------------------------
+# Vocal / monophonic pitch analysis
+# ---------------------------------------------------------------------------
+
+_BUCKET_FRAMES = 24  # ≈ 0.56 s per bucket at sr=22050, hop=512
+
+
+@dataclass(frozen=True, eq=False)
+class _FramePitch:
+    """pYIN output plus the two energy masks derived from it."""
+
+    f0: np.ndarray
+    usable: np.ndarray
+    rms: np.ndarray
+    energy_threshold: float
+    active: np.ndarray
+
+
+def _fit_length(array: np.ndarray, n: int) -> np.ndarray:
+    """Pad with edge values or truncate so ``array`` holds exactly ``n`` frames."""
+    if array.size == n:
+        return array
+    if array.size == 0:
+        return np.zeros(n, dtype=np.float64)
+    if array.size > n:
+        return array[:n]
+    return np.pad(array, (0, n - array.size), mode="edge")
+
+
+def _extract_frame_pitch(
+    y: np.ndarray,
+    sr: int,
+    min_f0_hz: float,
+    max_f0_hz: float,
+    energy_threshold: float | None,
+) -> _FramePitch:
+    """Run pYIN and derive the two energy gates used downstream.
+
+    ``usable`` is the strict mask for pitch statistics (voiced AND above the
+    energy gate).  ``active`` is the looser mask the rap/spoken classifier
+    needs, because it must also see frames that carry no stable fundamental.
+    """
+    f0, voiced, _probs = librosa.pyin(y, sr=sr, fmin=min_f0_hz, fmax=max_f0_hz)
+
+    # Always compute RMS: the gate below needs it whether or not the caller
+    # supplied an explicit threshold.  Computing it only inside the
+    # ``energy_threshold is None`` branch left it unbound for callers that
+    # passed a threshold.
+    rms = librosa.feature.rms(y=y, frame_length=2048)[0]
+    if energy_threshold is None:
+        # 5% of peak short-term RMS
+        energy_threshold = float(np.percentile(rms, 95)) * 0.05 if rms.size else 0.0
+
+    if rms.size != f0.size:
+        rms = np.interp(
+            np.linspace(0, 1, f0.size),
+            np.linspace(0, 1, rms.size),
+            rms,
+        ) if rms.size else np.zeros(f0.size, dtype=np.float64)
+
+    energy_ok = rms >= energy_threshold
+    usable = voiced & energy_ok & ~np.isnan(f0) & (f0 > min_f0_hz / 1.5)
+    active = rms >= (energy_threshold * 0.2)
+    return _FramePitch(
+        f0=f0,
+        usable=usable,
+        rms=rms,
+        energy_threshold=energy_threshold,
+        active=active,
+    )
+
+
+def _frame_timbre_features(
+    y: np.ndarray,
+    sr: int,
+    n_frames: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Spectral flatness and true onset events, both fitted to ``n_frames``.
+
+    Flatness separates pitched content from noise-like bursts.  Onset *events*
+    (not an envelope percentile) are what a listener hears as "syllables per
+    second", and that is what distinguishes rap's fixed cadence from speech.
+    """
+    try:
+        flatness = librosa.feature.spectral_flatness(y=y, hop_length=512)[0]
+    except Exception:
+        flatness = np.zeros(n_frames, dtype=np.float32)
+    flatness = _fit_length(flatness, n_frames)
+
+    try:
+        envelope = librosa.onset.onset_strength(y=y, sr=sr, hop_length=512)
+        try:
+            frames = librosa.onset.onset_detect(
+                onset_envelope=envelope,
+                sr=sr,
+                hop_length=512,
+                backtrack=False,
+                delta=0.3,
+                wait=1,
+            )
+        except TypeError:  # older librosa versions
+            frames = librosa.onset.onset_detect(
+                onset_envelope=envelope,
+                sr=sr,
+                hop_length=512,
+            )
+        onset_event_frames = np.asarray(frames, dtype=int)
+    except Exception:
+        onset_event_frames = np.array([], dtype=int)
+
+    return flatness, onset_event_frames
+
+
+def _classify_vocal_buckets(
+    frame_pitch: _FramePitch,
+    flatness: np.ndarray,
+    onset_event_frames: np.ndarray,
+    sr: int,
+    bucket: int = _BUCKET_FRAMES,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Tag each ~0.56 s bucket as rap, spoken, or neither.
+
+    Scoring is an additive hand-tuned rubric rather than a learned model:
+    with no labelled dataset available, a rubric whose weights can be read and
+    argued about beats a classifier whose errors cannot be explained.
+    """
+    n_frames = frame_pitch.f0.size
+    n_buckets = int(np.ceil(n_frames / bucket))
+    is_rap = np.zeros(n_buckets, dtype=bool)
+    is_spoken = np.zeros(n_buckets, dtype=bool)
+
+    for bi in range(n_buckets):
+        start = bi * bucket
+        end = min((bi + 1) * bucket, n_frames)
+        window = slice(start, end)
+        if not np.any(frame_pitch.active[window]):
+            continue
+
+        flatness_mean = float(np.mean(flatness[window]))
+        # Count real onset events inside the bucket.  A top-N percentile of
+        # the envelope always returns the same N frames, which is why rap's
+        # 8/s cadence and speech's 3-5/s jitter used to score identically.
+        onset_count = int(
+            np.sum((onset_event_frames >= start) & (onset_event_frames < end))
+        )
+        seconds = max((end - start) * (512.0 / sr), 1e-3)
+        onset_per_sec = onset_count / seconds
+
+        pitch_semi_std = 0.0
+        bucket_f0 = frame_pitch.f0[window]
+        pitched = bucket_f0[frame_pitch.usable[window] & (bucket_f0 > 0)]
+        if pitched.size >= 4:
+            pitch_semi_std = float(np.std(librosa.hz_to_midi(pitched)))
+
+        rap_score = 0.0
+        spoken_score = 0.0
+        # Thresholds sit at 0.22 / 0.10 rather than the textbook 0.45 / 0.30:
+        # after pre-emphasis and band shaping, noise-like rap bursts read
+        # ~0.25-0.30 on flatness instead of the ~1.0 pure noise produces.
+        if flatness_mean >= 0.22:
+            rap_score += 1.0
+            spoken_score += 0.8
+        elif flatness_mean >= 0.10:
+            rap_score += 0.3
+            spoken_score += 0.4
+
+        # Rap runs at ≥ 8/s in real 16ths; 7.0 keeps hybrid RAS stems tagged
+        # rap when noisy recordings drop events.  Conversation sits at 3-5/s,
+        # stage recitation at 4-7/s; sustained singing stays under ~3/s, and
+        # fast coloratura above that still separates via flatness < 0.10.
+        if onset_per_sec >= 7.0:
+            rap_score += 1.5
+        elif onset_per_sec >= 2.2:
+            spoken_score += 1.0
+            rap_score += 0.1
+
+        if pitch_semi_std >= 2.5:
+            spoken_score += 0.6
+            rap_score += 0.4
+        elif pitch_semi_std >= 1.2:
+            spoken_score += 0.2
+
+        # Rap never wins a tie: it needs a clear margin over spoken.
+        if rap_score >= 1.8 and rap_score >= spoken_score + 0.2:
+            is_rap[bi] = True
+        elif spoken_score >= 1.3 and rap_score < spoken_score + 0.3:
+            is_spoken[bi] = True
+
+    return is_rap, is_spoken
+
+
+def _expand_bucket_masks(
+    n_frames: int,
+    is_rap: np.ndarray,
+    is_spoken: np.ndarray,
+    bucket: int = _BUCKET_FRAMES,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project per-bucket labels back onto individual frames."""
+    rap_per_frame = np.zeros(n_frames, dtype=bool)
+    spoken_per_frame = np.zeros(n_frames, dtype=bool)
+    for bi in range(is_rap.size):
+        start = bi * bucket
+        end = min((bi + 1) * bucket, n_frames)
+        if is_rap[bi]:
+            rap_per_frame[start:end] = True
+        elif is_spoken[bi]:
+            spoken_per_frame[start:end] = True
+    return rap_per_frame, spoken_per_frame
+
+
+def _aggregate_vocal_mode(
+    active: np.ndarray,
+    usable: np.ndarray,
+    is_rap: np.ndarray,
+    is_spoken: np.ndarray,
+    n_frames: int,
+    bucket: int = _BUCKET_FRAMES,
+) -> str:
+    """Label the whole stem from *active* buckets rather than pitched frames.
+
+    Rap and speech produce almost no pYIN-voiced frames, so deriving the label
+    from pitched frames would silently downgrade a pure rap clip to "normal".
+    """
+    nb_rap = int(np.sum(is_rap))
+    nb_spoken = int(np.sum(is_spoken))
+    nb_active = int(
+        np.sum(
+            [
+                np.any(active[bi * bucket : min((bi + 1) * bucket, n_frames)])
+                for bi in range(is_rap.size)
+            ]
+        )
+    )
+    rap_share = nb_rap / max(nb_active, 1)
+    spoken_share = nb_spoken / max(nb_active, 1)
+
+    if rap_share >= 0.40 and rap_share >= spoken_share:
+        return "rap"
+    if spoken_share >= 0.40 and spoken_share > rap_share:
+        return "spoken"
+    if rap_share + spoken_share >= 0.25:
+        return "mixed"
+    if not np.any(usable):
+        return "peak_frac_low"
+    return "normal"
+
+
+def _stable_pitch_frames(
+    f0: np.ndarray,
+    usable_for_pitch: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep only frames inside a run of constant quantised MIDI.
+
+    Listeners judge intonation on held notes, not on every frame.  Slides,
+    decorative runs and breath artefacts all inflate the out-of-key ratio if
+    they are counted frame by frame.
+    """
+    midi_rounded = np.round(librosa.hz_to_midi(f0.copy()))
+    midi_rounded[~usable_for_pitch] = -999  # sentinel for "no pitch"
+
+    n_frames = midi_rounded.size
+    seg_ids = np.full(n_frames, -1, dtype=int)
+    current_id = 0
+    run = 0
+    previous = -999
+    for i in range(n_frames):
+        value = midi_rounded[i]
+        if value != -999 and value == previous:
+            run += 1
+        else:
+            if previous != -999 and run >= 4:  # ≥ 4 frames ≈ 0.09 s
+                seg_ids[i - run : i] = current_id
+                current_id += 1
+            run = 1 if value != -999 else 0
+        previous = value if value != -999 else -999
+
+    if previous != -999 and run >= 4:
+        seg_ids[n_frames - run :] = current_id
+
+    stable_mask = seg_ids >= 0
+    return stable_mask, f0[stable_mask]
+
+
+def _mean_cents_off(
+    midi_values: np.ndarray,
+    key_pcs: set[int],
+    in_key_mask: np.ndarray,
+) -> float:
+    """Mean distance (in cents) from out-of-key frames to the nearest key tone.
+
+    Averaged over *all* stable frames, not just the out-of-key ones, so the
+    figure is comparable across tracks with different amounts of error.
+    """
+    if midi_values.size == 0:
+        return 0.0
+
+    key_list = list(key_pcs)
+    total = 0.0
+    for idx in range(midi_values.size):
+        if in_key_mask[idx]:
+            continue
+        pitch_class = float(midi_values[idx]) % 12
+        diffs = [pitch_class - target for target in key_list]
+        diffs = [(d - 12 if d > 6 else d + 12 if d < -6 else d) for d in diffs]
+        total += min(abs(d) for d in diffs) * 100.0
+    return float(total / midi_values.size)
+
+
 def vocal_pitch_accuracy(
     y: np.ndarray,
     sr: int,
@@ -457,232 +766,36 @@ def vocal_pitch_accuracy(
         - ``mean_cents_off``: float — average deviation (in cents) from
           the nearest in-key note (useful for vibrato / detune analysis).
     """
+    frame_pitch = _extract_frame_pitch(
+        y, sr, min_f0_hz, max_f0_hz, energy_threshold
+    )
+    n_frames = frame_pitch.f0.size
+    flatness, onset_event_frames = _frame_timbre_features(y, sr, n_frames)
 
-    # --- pYIN ----------------------------------------------------------------
-    f0, voiced, _probs = librosa.pyin(
-        y,
-        sr=sr,
-        fmin=min_f0_hz,
-        fmax=max_f0_hz,
+    # Rap/spoken detection runs before any early exit: rap is fast transients
+    # with no stable harmonic and speech has weak formants, so both produce
+    # zero pYIN-voiced frames.  Exiting early would leave the caller to
+    # mislabel the stem as "peak_frac_low" — as if the mic had simply failed.
+    is_rap, is_spoken = _classify_vocal_buckets(
+        frame_pitch, flatness, onset_event_frames, sr
+    )
+    rap_per_frame, spoken_per_frame = _expand_bucket_masks(
+        n_frames, is_rap, is_spoken
     )
 
-    # --- Energy gating (extra filter on top of pYIN's voiced flag) -----------
-    if energy_threshold is None:
-        # 5% of peak short-term RMS
-        frame_length = 2048
-        rms = librosa.feature.rms(y=y, frame_length=frame_length)[0]
-        if rms.size > 0:
-            energy_threshold = float(np.percentile(rms, 95)) * 0.05
-        else:
-            energy_threshold = 0.0
-
-    # Align rms length with f0 length
-    if rms.size != f0.size:
-        rms_resampled = np.interp(
-            np.linspace(0, 1, f0.size),
-            np.linspace(0, 1, rms.size),
-            rms,
-        )
-    else:
-        rms_resampled = rms
-    energy_ok = rms_resampled >= energy_threshold
-
-    # --- Combine filters -----------------------------------------------------
-    usable = voiced & energy_ok & ~np.isnan(f0) & (f0 > min_f0_hz / 1.5)
-
-    # ---- Feature ④: rap / spoken segmentation (per-frame) ----------------
-    # CRITICAL ORDERING: rap/spoken detection must run BEFORE the
-    # `if not np.any(usable):` early-exit, because rap and spoken
-    # typically produce zero voiced frames from pYIN — rap is fast
-    # transients with no stable harmonic, spoken monologue has weak
-    # formants and no sustained pitch.  If we returned early we'd
-    # never detect the rap/spoken content, and downstream callers
-    # would mistakenly label it "peak_frac_low" as if the mic had
-    # simply failed to record vocals.
-    #
-    # Therefore we detect on ALL energy-active frames, not only pYIN-
-    # voiced frames.  Any frame above 20 % of the energy gate is
-    # considered "active vocal content" candidate and sent through
-    # the same bucketised classifier.
-    # Baseline active frame mask: any frame whose short-term RMS is at
-    # least 20% of the energy gate (covers quiet speaking / rap onset
-    # tails that pYIN's voiced-probability would reject outright).
-    active = rms_resampled >= (energy_threshold * 0.2)
-
-    try:
-        sf = librosa.feature.spectral_flatness(y=y, hop_length=512)[0]
-    except Exception:
-        sf = np.zeros(f0.size, dtype=np.float32)
-    if sf.size < f0.size:
-        sf = np.pad(sf, (0, f0.size - sf.size), mode="edge")
-    else:
-        sf = sf[: f0.size]
-
-    try:
-        oenv_all = librosa.onset.onset_strength(y=y, sr=sr, hop_length=512)
-        od_env = np.asarray(oenv_all, dtype=np.float32)
-        if od_env.size < f0.size:
-            od_env = np.pad(od_env, (0, f0.size - od_env.size), mode="edge")
-        else:
-            od_env = od_env[: f0.size]
-        # Actual onset events (not envelope percentile counts).  Returns
-        # frame indices where a real transient happened — this is what
-        # humans intuitively hear as "syllables per second".  rap bursts
-        # have regularly spaced ones, spoken syllables have jittery
-        # spacing, singing has sparse events mostly at note-attacks.
-        try:
-            _onset_frames = librosa.onset.onset_detect(
-                onset_envelope=oenv_all,
-                sr=sr,
-                hop_length=512,
-                backtrack=False,
-                delta=0.3,
-                wait=1,
-            )
-        except TypeError:  # older librosa versions
-            _onset_frames = librosa.onset.onset_detect(
-                onset_envelope=oenv_all,
-                sr=sr,
-                hop_length=512,
-            )
-        onset_event_frames = np.asarray(_onset_frames, dtype=int)
-    except Exception:
-        od_env = np.zeros(f0.size, dtype=np.float32)
-        onset_event_frames = np.array([], dtype=int)
-
-    BUCKET = 24  # ~0.56 s per bucket
-
-    n_buckets = int(np.ceil(f0.size / BUCKET))
-    is_rap_bucket = np.zeros(n_buckets, dtype=bool)
-    is_spoken_bucket = np.zeros(n_buckets, dtype=bool)
-
-    for bi in range(n_buckets):
-        s0 = bi * BUCKET
-        s1 = min((bi + 1) * BUCKET, f0.size)
-        sl = slice(s0, s1)
-        if not np.any(active[sl]):
-            continue
-
-        sf_m = float(np.mean(sf[sl]))
-        # Onset count — number of librosa-detected onset events that fall
-        # inside this bucket.  This is *fundamentally different* from
-        # envelope percentile counts (which always clipped to the same
-        # ~4 events no matter whether the input was rap / spoken / sung
-        # — because a "top-N percentile" is always N frames).  Now rap
-        # with its tight 8.3/s fixed cadence produces a higher true
-        # event count than spoken with 3-5/s jittered syllables.
-        bucket_n = s1 - s0
-        # Count how many onset_event_frames fall inside [s0, s1).
-        # Event frames returned from onset_detect are in hop_length=512
-        # units — same scale as our bucket indices s0/s1.
-        onset_count = int(np.sum((onset_event_frames >= s0) & (onset_event_frames < s1)))
-        onset_per_sec = onset_count / max(bucket_n * (512.0 / sr), 1e-3)
-
-        f0_slice = f0[s0:s1]
-        usable_slice = usable[s0:s1]
-        f0_in_bucket = f0_slice[usable_slice & (f0_slice > 0)]
-        pitch_semi_std = 0.0
-        if f0_in_bucket.size >= 4:
-            midi_in = librosa.hz_to_midi(f0_in_bucket)
-            pitch_semi_std = float(np.std(midi_in))
-
-        # --- Classification (hand-tuned scores per category) --------------
-        # SF thresholds lowered from original (0.45 / 0.30) → (0.22/0.10)
-        # because white-noise rap bursts have a surprisingly *structured*
-        # spectrum after preemphasis / band-shaping — SF reads ~0.25–0.30
-        # instead of textbook 1.00 on pure white noise.
-        rap_score = 0.0
-        spoken_score = 0.0
-        if sf_m >= 0.22:
-            rap_score += 1.0
-            spoken_score += 0.8
-        elif sf_m >= 0.10:
-            rap_score += 0.3
-            spoken_score += 0.4
-
-        # Onset cadence — after moving to true onset_detect event counts
-        # rap cadences are now correctly separated from spoken jitter.
-        # Thresholds:
-        #   - rap ≥ 7.0 / s  (real 16th-note rap is ≥ 8/s, but noisy
-        #     recordings lose some events → 7.0 keeps RAS/RAP hybrid
-        #     stems still tagged rap; Apocalypse's RAP-on-melody backing
-        #     layer now triggers rap mode).
-        #   - spoken 2.2–7.0 / s (conversational 3-5, stage 念白 4-7).
-        #   - singing < ~3 / s (sustained note attacks).  Fast coloratura
-        #     up to 6/s still disambiguates via SF < 0.10.
-        if onset_per_sec >= 7.0:
-            rap_score += 1.5
-        elif onset_per_sec >= 2.2:
-            spoken_score += 1.0
-            rap_score += 0.1
-
-        if pitch_semi_std >= 2.5:
-            spoken_score += 0.6
-            rap_score += 0.4
-        elif pitch_semi_std >= 1.2:
-            spoken_score += 0.2
-
-        # Decision: rap_score ≥ 1.8 AND gap ≥ spoken_score + 0.2
-        # (strict rap-vs-spoken tiebreak → rap never wins on ties;
-        # spoken ≥ 1.3 and spoken wins or ties → spoken).
-        if rap_score >= 1.8 and rap_score >= spoken_score + 0.2:
-            is_rap_bucket[bi] = True
-        elif spoken_score >= 1.3 and rap_score < spoken_score + 0.3:
-            is_spoken_bucket[bi] = True
-
-    # Map bucket → per-frame
-    rap_per_frame = np.zeros(f0.size, dtype=bool)
-    spoken_per_frame = np.zeros(f0.size, dtype=bool)
-    for bi in range(n_buckets):
-        s0 = bi * BUCKET
-        s1 = min((bi + 1) * BUCKET, f0.size)
-        if is_rap_bucket[bi]:
-            rap_per_frame[s0:s1] = True
-        elif is_spoken_bucket[bi]:
-            spoken_per_frame[s0:s1] = True
-
-    # Counts are computed over *active* frames, not just pYIN-usable
-    # frames, because rap / spoken stems almost always produce zero
-    # pYIN-voiced — rap has no stable fundamental, spoken has weak
-    # formants and no sustained pitch.  If we counted only usable,
-    # downstream callers would see rap_frames=0 and get confused.
-    rap_frames_count = int(np.sum(active & rap_per_frame))
-    spoken_frames_count = int(np.sum(active & spoken_per_frame))
+    # Counts run over *active* frames, not pYIN-usable ones, for the same
+    # reason: rap and speech would otherwise report zero.
+    rap_frames_count = int(np.sum(frame_pitch.active & rap_per_frame))
+    spoken_frames_count = int(np.sum(frame_pitch.active & spoken_per_frame))
     extreme_frames_count = 0
 
-    # vocal_mode aggregate is computed over *all active buckets* so a
-    # rap clip that beats pYIN (pYIN voiced=0) still gets labelled "rap"
-    # correctly, not "peak_frac_low".
-    nb_rap = int(np.sum(is_rap_bucket))
-    nb_spk = int(np.sum(is_spoken_bucket))
-    nb_active = int(
-        np.sum(
-            [
-                np.any(active[bi * BUCKET : min((bi + 1) * BUCKET, f0.size)])
-                for bi in range(n_buckets)
-            ]
-        )
+    vocal_mode = _aggregate_vocal_mode(
+        frame_pitch.active, frame_pitch.usable, is_rap, is_spoken, n_frames
     )
-    rap_pct_g = nb_rap / max(nb_active, 1)
-    spk_pct_g = nb_spk / max(nb_active, 1)
-    if rap_pct_g >= 0.40 and rap_pct_g >= spk_pct_g:
-        _global_vocal_mode = "rap"
-    elif spk_pct_g >= 0.40 and spk_pct_g > rap_pct_g:
-        _global_vocal_mode = "spoken"
-    elif rap_pct_g + spk_pct_g >= 0.25:
-        _global_vocal_mode = "mixed"
-    elif not np.any(usable):
-        _global_vocal_mode = "peak_frac_low"
-    else:
-        _global_vocal_mode = "normal"
+    usable_for_pitch = frame_pitch.usable & ~rap_per_frame & ~spoken_per_frame
 
-    # usable_for_pitch = pYIN considered it voiced AND our classifier
-    # did NOT label the bucket rap or spoken.
-    usable_for_pitch = usable & ~rap_per_frame & ~spoken_per_frame
-
-    if not np.any(active):
-        # No active frames at all (e.g. silent stem).  Still emit mode
-        # (peak_frac_low via the branch above) for downstream callers.
+    if not np.any(frame_pitch.active):
+        # Silent stem.  Mode is still emitted (peak_frac_low) for callers.
         return {
             "valid_frames": 0,
             "wrong_frames": 0,
@@ -691,13 +804,12 @@ def vocal_pitch_accuracy(
             "rap_frames": 0,
             "spoken_frames": 0,
             "extreme_frames": 0,
-            "vocal_mode": _global_vocal_mode,
+            "vocal_mode": vocal_mode,
         }
 
     if not np.any(usable_for_pitch):
-        # Some usable frames existed, but all of them were rap or spoken
-        # (pitch statistic could not be meaningfully computed).  Report
-        # zero pitch validity + rap/spoken counts.
+        # Pitched frames existed but all of them were rap or spoken, so no
+        # pitch statistic can be computed meaningfully.
         return {
             "valid_frames": 0,
             "wrong_frames": 0,
@@ -709,113 +821,60 @@ def vocal_pitch_accuracy(
             "rap_frames": rap_frames_count,
             "spoken_frames": spoken_frames_count,
             "extreme_frames": extreme_frames_count,
-            "vocal_mode": _global_vocal_mode,
+            "vocal_mode": vocal_mode,
         }
 
-    # --- Segment stability filter -------------------------------------------
-    # Human listeners judge intonation on sustained notes, not on every
-    # single frame.  Slides, decorative runs and breath artefacts all
-    # inflate the wrong-note ratio.  Keep only pitch segments whose
-    # quantised MIDI stays constant for ``min_seg_length`` consecutive
-    # frames — roughly one 16th note at 120 BPM.
-    usable_f0 = f0.copy()
-    usable_mask = usable_for_pitch.copy()
-    midi_rounded = np.round(librosa.hz_to_midi(usable_f0))
-    midi_rounded[~usable_mask] = -999  # sentinel
+    # Vocal stamina is measured on pYIN's raw usable mask, before the
+    # stability filter: rappers and MCs still need breath cadence.
+    voiced_segments = _collect_contiguous_segments(
+        frame_pitch.usable, sr, min_seg_s=1.0
+    )
+    _stable_mask, stable_f0 = _stable_pitch_frames(
+        frame_pitch.f0, usable_for_pitch
+    )
+    valid_frames = int(stable_f0.size)
 
-    # ---- Feature ②: continuous voiced segments BEFORE stability filter ----
-    # Human vocal "续航" = 能连续唱多久不换气。
-    # Uses pYIN's raw usable mask (which already filters out true silence
-    # + unvoiced noise).  Rap and spoken buckets still count toward
-    # vocal stamina — rappers and MCs still need to hold breath cadence
-    # to deliver lines without pausing.
-    voiced_segments = _collect_contiguous_segments(usable, sr, min_seg_s=1.0)
-
-    # Label connected segments
-    seg_ids = np.full(len(midi_rounded), -1, dtype=int)
-    current_id = 0
-    seg_len = 0
-    prev_midi = -999
-    i = 0
-    while i < len(midi_rounded):
-        if midi_rounded[i] != -999 and midi_rounded[i] == prev_midi:
-            seg_len += 1
-        else:
-            # Close previous segment
-            if prev_midi != -999 and seg_len >= 4:  # >= 4 frames ≈ 0.09s
-                seg_ids[i - seg_len : i] = current_id
-                current_id += 1
-            seg_len = 1 if midi_rounded[i] != -999 else 0
-        prev_midi = midi_rounded[i] if midi_rounded[i] != -999 else -999
-        i += 1
-    # Don't forget the last segment
-    if prev_midi != -999 and seg_len >= 4:
-        seg_ids[i - seg_len : i] = current_id
-
-    stable_mask = seg_ids >= 0
-    usable_f0_final = f0[stable_mask]
-    pc = np.round(librosa.hz_to_midi(usable_f0_final)) % 12
-
-    valid_frames = int(pc.size)
     if valid_frames == 0:
-        # Stability filter eliminated every pitched frame (possible even
-        # after rap/spoken exclusion — e.g. all singing was fast melisma).
-        # Still need to emit rap/spoken counters + mode for callers.
-        singing = 0
-        total_mix = max(singing + rap_frames_count + spoken_frames_count + extreme_frames_count, 1)
-        rp = rap_frames_count / total_mix
-        sp = spoken_frames_count / total_mix
-        if rp >= 0.40 and rp >= sp:
-            vm = "rap"
-        elif sp >= 0.40 and sp > rp:
-            vm = "spoken"
-        elif rp + sp >= 0.30:
-            vm = "mixed"
+        # Stability filter removed every pitched frame — possible when all
+        # singing was fast melisma.  Counters and mode still ship.
+        total = max(
+            rap_frames_count + spoken_frames_count + extreme_frames_count, 1
+        )
+        rap_share = rap_frames_count / total
+        spoken_share = spoken_frames_count / total
+        if rap_share >= 0.40 and rap_share >= spoken_share:
+            fallback_mode = "rap"
+        elif spoken_share >= 0.40 and spoken_share > rap_share:
+            fallback_mode = "spoken"
+        elif rap_share + spoken_share >= 0.30:
+            fallback_mode = "mixed"
         else:
-            vm = "normal"
+            fallback_mode = "normal"
         return {
             "valid_frames": 0,
             "wrong_frames": 0,
             "wrong_ratio": 0.0,
             "mean_cents_off": 0.0,
             "voiced_segments": voiced_segments,
-            "max_voiced_segment_s": max((s["duration_s"] for s in voiced_segments), default=0.0),
+            "max_voiced_segment_s": max(
+                (s["duration_s"] for s in voiced_segments), default=0.0
+            ),
             "pitch_jump_ratio": 0.0,
             "rap_frames": rap_frames_count,
             "spoken_frames": spoken_frames_count,
             "extreme_frames": extreme_frames_count,
-            "vocal_mode": vm,
+            "vocal_mode": fallback_mode,
         }
 
-    in_key_mask = np.isin(pc.astype(int), list(key_pcs))
+    midi_values = librosa.hz_to_midi(stable_f0)
+    pitch_classes = np.round(midi_values).astype(int) % 12
+    in_key_mask = np.isin(pitch_classes, list(key_pcs))
     wrong_frames = int(np.sum(~in_key_mask))
 
-    # Cents-off (only for out-of-key frames)
-    midi_unrounded = librosa.hz_to_midi(usable_f0_final)
-    cents_off = np.zeros(valid_frames, dtype=np.float64)
-    key_pcs_list = list(key_pcs)
-    for i in range(valid_frames):
-        if not in_key_mask[i]:
-            midi_val = float(midi_unrounded[i])
-            midi_pc = midi_val % 12
-            # Distance to nearest in-key pc, wrapping around
-            diffs = [midi_pc - tc for tc in key_pcs_list]
-            diffs = [(d - 12 if d > 6 else d + 12 if d < -6 else d) for d in diffs]
-            cents_off[i] = min(abs(d) for d in diffs) * 100.0
-
-    mean_cents_off = float(np.mean(cents_off)) if valid_frames > 0 else 0.0
-
-    # ---- Feature ③: pitch jump ratio (>80 cents) in stable frames ----
-    # > 80 cents jump between consecutive stable voiced frames is a strong
-    # indicator of wrong notes vs. intended melodic leap.
-    pitch_jump_ratio = _compute_pitch_jump_ratio(usable_f0_final, midi_unrounded)
-
-    # NOTE: vocal_mode was already computed over *all active buckets*
-    # (including non-pitched rap/spoken that pYIN never called voiced).
-    # The per-bucket global mode `_global_vocal_mode` is the authoritative
-    # label.  Do NOT re-derive it from valid_frames here or clips that
-    # are 100 % rap / spoken will degrade to "normal" silently.
-    vocal_mode = _global_vocal_mode
+    mean_cents_off = _mean_cents_off(midi_values, key_pcs, in_key_mask)
+    # A > 80 cent jump between consecutive stable frames signals a wrong note
+    # far more reliably than an intended melodic leap.
+    pitch_jump_ratio = _compute_pitch_jump_ratio(stable_f0, midi_values)
 
     return {
         "valid_frames": valid_frames,
@@ -824,7 +883,9 @@ def vocal_pitch_accuracy(
         "mean_cents_off": mean_cents_off,
         # ② 续航指标
         "voiced_segments": voiced_segments,
-        "max_voiced_segment_s": max((s["duration_s"] for s in voiced_segments), default=0.0),
+        "max_voiced_segment_s": max(
+            (s["duration_s"] for s in voiced_segments), default=0.0
+        ),
         # ③ 音准跳变
         "pitch_jump_ratio": pitch_jump_ratio,
         # ④ rap/spoken frame counts + aggregate mode label
