@@ -1,0 +1,223 @@
+# BandSync
+
+以鼓为动态时间参考的多轨乐队排练同步分析系统。
+
+BandSync 面向使用 DAW 或数字调音台录制同步分轨的乐队。系统离线提取鼓轨 Beat 与各乐器瞬态，区分“鼓速波动”和“成员相对鼓的同步变化”，定位值得复听的排练窗口。核心分析不依赖 GPU、账号或大模型 API。
+
+## 技术栈
+
+| 层 | 选型 |
+|---|---|
+| 后端 | Python 3.11 · FastAPI · SQLAlchemy 2.0 · SQLite |
+| 音频 | librosa · NumPy · SciPy · soundfile；YIN/pYIN、Chroma CQT、瞬态检测自实现 |
+| 前端 | React 18 · TypeScript · Vite |
+| 任务 | 进程内后台任务 + 显式状态机（排队/处理/失败/重试），重启自动恢复 |
+| 报告 | SSE 流式推送；确定性模板为主，LLM 润色可选可关 |
+
+## 当前范围
+
+第一版严格支持：
+
+- 同一 DAW 时间点导出的 WAV 分轨；
+- 必需 Drums 与 Bass，Rhythm Guitar 可选；
+- 鼓轨动态 Beat 与局部 BPM；
+- 保持时间顺序的一对一共享瞬态匹配；
+- 中位偏移、中位绝对偏移、P95、目标/鼓双向覆盖率与数据置信度；
+- 4 小节窗口聚合与问题窗口检测；
+- 时间轴、分轨片段播放与确定性中文报告；
+- 历史会话、失败重试、重新分析、删除和 JSON/文本导出；
+- 服务重启后将中断任务标记为可重试失败，避免永久停留在处理中；
+- 可选 OpenAI-compatible LLM 报告润色。
+
+**主线不做**：实时分析、艺术表现力评分、责任归属判定、发行版打包。
+
+以下能力以**默认关闭的可选模块**提供，缺任一项都不影响主流程（配置见「可选扩展能力」）：Demucs 6-stems 混音分离；音准与调性统计——只报告音高偏差分布和调性匹配度，不做带参照旋律的错音判定。
+
+当前实现状态、环境阻塞和后续顺序记录在 `docs/项目记忆胶囊.md`。
+
+## 目录
+
+```text
+analysis/             音频校验、Beat/Onset、事件匹配、指标与问题检测
+backend/app/          FastAPI、SQLite、后台任务、文件与报告 API
+frontend/             Vite + React + TypeScript 仪表盘
+configs/              集中式算法阈值
+tests/                确定性算法单元测试
+scripts/              无版权合成演示音频生成器
+data/sessions/        本地 Session 音频（默认不纳入版本控制）
+```
+
+## 本地开发
+
+要求 Python 3.11+ 与 Node.js 20+。
+
+如果项目来自源码归档或 ChirpLink 音频恢复，可运行 `python SETUP_PROJECT.py --dev` 重建 Python 环境；npm Registry 可用时加 `--with-frontend` 自动安装前端依赖。
+
+### 后端
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+Copy-Item .env.example .env
+uvicorn backend.app.main:app --reload
+```
+
+API 默认位于 `http://127.0.0.1:8000`，交互文档位于 `/docs`。
+
+### 前端
+
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+```
+
+前端默认位于 `http://localhost:5173`，开发服务器会把 `/api` 代理到后端。
+
+## 无版权演示数据
+
+```powershell
+python scripts/generate_demo_audio.py
+python scripts/analyze_demo.py
+```
+
+脚本生成 32 秒同步鼓、贝斯和吉他 WAV：贝斯通常晚 18ms，并在 20–28 秒区间人为晚 72ms，可用于验证问题窗口能否恢复已知扰动。
+
+当前端到端结果能够恢复约 69.7ms 的局部贝斯偏移，并生成对应问题窗口。由于分析 Hop 带来时间量化，结果不应宣称达到 1ms 级测量精度。
+
+网上的业余乐队排练视频通常只有一个混合音轨，只适合压力测试鼓 Beat 与局部 Tempo，对 Bass/Guitar 相对鼓的同步结论没有足够证据。具有使用权的本地素材可转换为 WAV 后放在 `data/external/`，该目录默认不进入版本控制：
+
+```powershell
+python scripts/inspect_reference_audio.py data/external/rehearsal.wav
+```
+
+该命令只生成 Reference-only Tempo 检查结果；完整同步分析仍应优先使用同一 DAW 导出的分轨。
+
+## 测试与检查
+
+```powershell
+pytest
+ruff check .
+Set-Location frontend
+npm run typecheck
+npm run build
+```
+
+核心单元测试覆盖一对一事件匹配、毫秒偏移、覆盖率、Tempo 指标、阈值校验与确定性报告。真实可用性仍需要同步多轨排练录音和人工试听标注验证。
+
+## API 流程
+
+1. `POST /api/sessions`：上传名称、Drums、Bass 和可选 Guitar；
+2. `POST /api/sessions/{id}/analyze`：提交离线后台分析；
+3. `GET /api/sessions/{id}`：轮询 `pending/processing/completed/failed`；
+4. `GET /api/sessions/{id}/analysis`：获取结构化指标、曲线和窗口；
+5. `GET /api/sessions/{id}/tracks/{instrument}/audio`：播放本地分轨；
+6. `POST /api/sessions/{id}/report`：生成规则报告或可选 LLM 报告；
+7. `GET /api/sessions/{id}/reports`：读取报告历史；
+8. `DELETE /api/sessions/{id}`：删除非运行中的会话及本地音轨。
+
+同一会话在 `pending/processing` 状态下不能重复提交或删除。重新分析会先清理旧分析结果和旧报告，避免把陈旧结果误认为新结果。当前后台任务运行在单个 FastAPI 进程内，不是分布式队列；应用重启后，未完成任务会进入 `failed` 并允许用户从界面重新分析。
+
+## 可选 LLM
+
+默认 `BANDSYNC_LLM_ENABLED=false`，不配置 API 也能使用全部核心功能。若要启用兼容 OpenAI Chat Completions 的供应商，配置：
+
+```dotenv
+BANDSYNC_LLM_ENABLED=true
+BANDSYNC_LLM_BASE_URL=https://your-provider.example/v1
+BANDSYNC_LLM_API_KEY=replace-me
+BANDSYNC_LLM_MODEL=replace-me
+```
+
+音频永远不会发送给 LLM。模型只接收全局指标、最多五个问题窗口和数据质量提示；请求失败会自动退回确定性模板报告。
+
+## 分析边界
+
+- 鼓是乐队内部动态参考，不是外部“正确答案”；
+- 鼓速曲线只能说明稳定性或变化，不能证明鼓手演奏错误；
+- 轨道间结果表示检测到的共享瞬态在时间上的接近程度，不等同于乐谱级正确性；
+- 低覆盖率、轨道时长不一致或事件不足时，系统会输出质量警告；
+- 目标轨覆盖率与鼓参考覆盖率会分别显示，避免单侧样本造成过度自信；
+- 所有问题窗口都应回到对应音频片段进行人工确认。
+
+## 下一验证门槛
+
+在继续扩展功能前，应使用真实录音与受控扰动验证：
+
+- 50ms 容忍范围内的 Onset Precision/Recall/F1；
+- 人为加入 20–100ms 偏移后的恢复误差；
+- 已知异常窗口的命中率；
+- Drums + Bass 成功后再扩大 Guitar 样本；
+- 普通手机混音与音源分离继续排除在第一版之外。
+
+## 可选扩展能力（默认关闭）
+
+BandSync 把 Demucs 6-stems 分离、ZLUDA AMD 支持、Ollama 本地 LLM 报告
+都做成了可选模块——缺哪一个都不影响基础分析。想打开时按需配置即可。
+
+### 混音一键分离（Demucs HTDemucs4_6stems.th）
+
+后端已经把模型、配置、ZLUDA shim、PyTorch DLL 全部裁剪到 `vendor/msst/`。
+需要做的只是在 `.env` 里打开：
+
+```env
+BANDSYNC_DEMUCS_ENABLED=true
+BANDSYNC_DEMUCS_MODEL_PATH=vendor/msst/data/pretrain/multi_stem_models/HTDemucs4_6stems.th
+BANDSYNC_DEMUCS_CONFIG_PATH=vendor/msst/configs/HTDemucs4_6stems.th.yaml
+BANDSYNC_DEMUCS_ZLUDA_HOME=vendor/msst/zluda
+```
+
+- **NVIDIA 卡**：无需额外操作，PyTorch 原生走 CUDA。
+- **AMD 卡**：ZLUDA shim 会把 `cuda:0` 请求重定向到 AMD 设备；Windows 下如果第一次
+  跑 Demucs 看到 `WinError 126`，在当前 shell 里先设
+  `$env:AMD_SERIALIZE_KERNEL="3"` 再启动后端。
+- **纯 CPU**：把 `BANDSYNC_DEMUCS_ENABLED=false` 即可；基础分析管道本身跑在 CPU 上。
+
+分离产物落在 `data/separations/<session_id>/`（6 个 stem：drums / bass / guitar /
+piano / vocals / other）。Session 删除时会跟着级联清理磁盘。
+
+### 本地 LLM 报告（Ollama）
+
+BandSync 支持 **Ollama 本地模型** / **OpenAI-compatible 远程 API** / **无 LLM（模板回落）**
+三种模式，且 LLM 报告在 1.5B 模型上也能稳定结构化输出。
+
+**安装 Ollama（Windows）**：去 <https://ollama.com/download/windows> 下载，装完：
+
+```powershell
+ollama pull qwen2.5:1.5b-instruct          # ~900 MB，中文指令跟随好
+ollama serve                               # 默认监听 127.0.0.1:11434
+```
+
+**.env 配置**：
+
+```env
+BANDSYNC_LLM_ENABLED=true
+BANDSYNC_LLM_MODE=auto                     # ollama | remote | auto
+BANDSYNC_LLM_OLLAMA_HOST=http://127.0.0.1:11434
+BANDSYNC_LLM_OLLAMA_MODEL=qwen2.5:1.5b-instruct
+# 如果想同时配远程 API 作为后备：
+# BANDSYNC_LLM_BASE_URL=https://api.deepseek.com/v1
+# BANDSYNC_LLM_API_KEY=sk-xxxx
+# BANDSYNC_LLM_MODEL=deepseek-chat
+```
+
+**SSE 流式生成**：前端点"可选 LLM 润色"按钮后会边生成边打出来；后端失败时
+自动回落模板报告（**永远不会让用户看到"生成失败"的错误界面**）。API：
+
+| 端点 | 含义 |
+|---|---|
+| `POST /api/sessions/{id}/report?prefer_llm=true` | 一次性（阻塞）生成 |
+| `GET /api/sessions/{id}/report/stream?prefer_llm=true` | SSE 流式：start / token / done / error 四种事件 |
+
+### 其他
+
+- **指纹缓存**：分析结果自动用 session 音轨 mtime + config 做 SHA256 指纹，
+  **输入和配置都没变化时直接跳过 DSP**（实测 10 分钟混音第二次跑从 0.49s 降到
+  0.017s，29× 加速）。想强制重新分析：
+  `POST /api/sessions/{id}/analyze?force=true`。
+- **冷启动预热**：后端启动时 lifespan 里会主动跑一遍 dummy onset，让
+  librosa / numba 的 JIT 编译在启动阶段吃掉，用户第一次点分析直接进热路径。
+- **健康检查**：`GET /api/health` 返回 Demucs 模型名、6-stems、磁盘占用、
+  已分离 session 数、LLM 后端形态（ollama / remote / ollama+remote / disabled）。
+  前端顶栏每 10 秒轮询，把这些信息全部渲染出来，一眼看清当前部署状态。
